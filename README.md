@@ -210,6 +210,35 @@ Teleop is a dry run unless `enable_hardware:=true` with the same interlocks as
 navigation. In hardware mode the gate additionally requires a fresh, neutral
 Unitree remote; touching it takes over and disarms.
 
+### Simple version: raw LiDAR only (`teleop_raw`)
+
+`mode:=teleop_raw` uses the same gamepad controls, collision monitor and
+command gate, but with no FAST-LIO, odometry or map. Each raw scan is moved into
+the robot frame with the fixed mount from `robot_config` (`base_to_imu_*` plus
+`imu_to_lidar_xyz`) and filtered by the self-filter box, range and obstacle
+height band. The result goes straight to `/perception/obstacles`.
+
+```bash
+# robot: G1 onboard Mid360 stream
+ros2 launch g1_navigation bringup.launch.py mode:=teleop_raw sensor_source:=utlidar \
+  robot_config:=/absolute/path/robot_g1_head.yaml
+# PC: RViz viewed from the robot (fixed frame base_footprint)
+ros2 launch g1_navigation pc.launch.py layout:=teleop_raw
+```
+
+With `sensor_source:=livox` (and `livox_config`), the driver publishes
+PointCloud2 on `/livox/lidar`. Limitations compared with `teleop`:
+
+- **No obstacle memory.** An obstacle is only seen while the LiDAR sees it.
+  The upside-down head Mid360 can't see the floor within ~0.96 m, and at 0.5 m
+  only objects taller than ~0.6 m. Low objects (boxes, steps, feet) vanish as
+  you approach and **will not stop the robot**. This mode is for walls, people
+  and furniture.
+- The robot is assumed level. Body pitch and roll while walking tilt the scan,
+  so the floor can show up as obstacles far away (raise `obstacle_min_height`
+  if it does).
+- No live map or saving. Records a raw `teleop_raw_*_bag` unless `record_bag:=false`.
+
 ## Check localization before navigating
 
 ```bash

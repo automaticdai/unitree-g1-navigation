@@ -5,11 +5,15 @@ Run after sourcing a Humble workspace. No SDK or robot: the synthetic robot is
 stationary at the odom origin and a wall is placed in front of it. Checks the
 approach slowdown, unreduced reverse away from the wall, deadman release, the
 close-contact freeze, and joystick loss disarming the gate.
+
+With --raw, runs mode:=teleop_raw instead: the same scene arrives as raw LiDAR
+scans on /livox/lidar (no /Odometry), as livox_ros_driver2 would publish them.
 """
 import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -29,6 +33,7 @@ from g1_navigation.ros_helpers import cloud
 
 # Must match config/teleop.yaml.
 AXIS_LINEAR, DEADMAN_AXIS, ARM, MAX_VX, MAX_VX_REVERSE = 1, 2, 7, 0.2, 0.1
+RAW = '--raw' in sys.argv[1:]
 
 
 def scene(wall_x):
@@ -42,8 +47,10 @@ def scene(wall_x):
 
 
 class Probe(Node):
-    def __init__(self):
+    def __init__(self, sensor_offset):
         super().__init__('synthetic_teleop_probe')
+        self.sensor_offset = sensor_offset  # base -> scan frame translation (level mounts only)
+        self.raw_pub = self.create_publisher(PointCloud2, '/livox/lidar', qos_profile_sensor_data)
         self.odom_pub = self.create_publisher(Odometry, '/Odometry', 10)
         self.scan_pub = self.create_publisher(PointCloud2, '/cloud_registered_body', 10)
         self.joy_pub = self.create_publisher(Joy, '/joy', qos_profile_sensor_data)
@@ -68,12 +75,18 @@ class Probe(Node):
         if now - self.last_scan >= 0.1:
             self.last_scan = now
             stamp = self.get_clock().now().to_msg()
+            if RAW:
+                self.raw_pub.publish(cloud(self.points - self.sensor_offset, 'livox_frame', stamp))
+                return self.publish_joy(now)
             odom = Odometry()
             odom.header.frame_id, odom.child_frame_id, odom.header.stamp = 'camera_init', 'body', stamp
             odom.pose.pose.orientation.w = 1.
             self.odom_pub.publish(odom)
             # Body (Mid360 IMU) frame sits 1 m above the base in robot.yaml.
             self.scan_pub.publish(cloud(self.points - [0., 0., 1.], 'body', stamp))
+        self.publish_joy(now)
+
+    def publish_joy(self, now):
         if self.joy_enabled and now - self.last_joy >= 0.05:
             self.last_joy = now
             msg = Joy()
@@ -184,7 +197,7 @@ def run(smoke, approach_extent):
     smoke.require(1., lambda: s['status'].startswith('DISARMED') and near(s['preview'], 0., 1e-6),
                   'Joystick loss did not disarm the gate')
 
-    print(f'PASS: approach slowed forward to {forward_safe:.3f} m/s (wall 0.15 m ahead); '
+    print(f'PASS ({"teleop_raw" if RAW else "teleop"}): approach slowed forward to {forward_safe:.3f} m/s (wall 0.15 m ahead); '
           f'reverse away passed at {reverse_preview:.3f} m/s; deadman release held zero while armed; '
           f'close contact (wall 0.38 m) froze forward, reverse gave {frozen_reverse:.3f} m/s; '
           f'joystick loss disarmed ({s["status"]}).')
@@ -195,7 +208,11 @@ def main():
         directory = Path(directory)
         share = Path(get_package_share_directory('g1_navigation'))
         config = yaml.safe_load((share / 'config/robot.yaml').read_text())
-        config['/**']['ros__parameters']['calibration_confirmed'] = True
+        params = config['/**']['ros__parameters']
+        params['calibration_confirmed'] = True
+        if params['base_to_imu_xyzw'] != [0., 0., 0., 1.]:
+            raise RuntimeError('The synthetic scene assumes a level example mount')
+        sensor_offset = np.add(params['base_to_imu_xyz'], params['imu_to_lidar_xyz'])
         config_path = directory / 'robot.yaml'
         config_path.write_text(yaml.safe_dump(config))
         overrides = yaml.safe_load((share / 'config/nav2_overrides.yaml').read_text())
@@ -204,12 +221,12 @@ def main():
         log_path = directory / 'launch.log'
         with log_path.open('w') as log:
             launch = subprocess.Popen([
-                'ros2', 'launch', 'g1_navigation', 'bringup.launch.py', 'mode:=teleop',
+                'ros2', 'launch', 'g1_navigation', 'bringup.launch.py', f'mode:={"teleop_raw" if RAW else "teleop"}',
                 'start_sensors:=false', 'enable_hardware:=false', 'record_bag:=false',
                 f'robot_config:={config_path}'],
                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             rclpy.init()
-            probe = Probe()
+            probe = Probe(sensor_offset)
             try:
                 run(Smoke(launch, probe), approach_extent)
             except BaseException:

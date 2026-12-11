@@ -20,5 +20,6 @@ setup(
         'gamepad_teleop = g1_navigation.gamepad_teleop:main',
         'footprint_publisher = g1_navigation.footprint_publisher:main',
         'utlidar_relay = g1_navigation.utlidar_relay:main',
+        'raw_obstacles = g1_navigation.raw_obstacles:main',
     ]},
 )
