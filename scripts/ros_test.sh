@@ -23,6 +23,7 @@ docker run --rm \
       timeout 90s python3 scripts/smoke_navigation.py; rc=$?
       if [ "$rc" -eq 0 ] && [ -f scripts/smoke_teleop.py ]; then
         timeout 120s python3 scripts/smoke_teleop.py; rc=$?
+        if [ "$rc" -eq 0 ]; then timeout 120s python3 scripts/smoke_teleop.py --raw; rc=$?; fi
       fi
     fi
     exit $rc

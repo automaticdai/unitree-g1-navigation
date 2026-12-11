@@ -1,7 +1,10 @@
 """One process graph per operating mode. Mapping never starts a command bridge.
 
 Teleop runs the live-mapping pipeline with the collision monitor, gamepad and a
-teleop-profile bridge, but no Nav2, map server or localizer."""
+teleop-profile bridge, but no Nav2, map server or localizer.
+
+teleop_raw is the minimal version: raw LiDAR scans go straight to obstacles in
+the robot frame (raw_obstacles), with no FAST-LIO, odometry, map or obstacle memory."""
 from pathlib import Path
 import tempfile
 import time
@@ -21,7 +24,7 @@ def build(context):
 
     mode = arg('mode')
     replay, hardware = arg('replay') == 'true', arg('enable_hardware') == 'true'
-    if hardware and (mode not in ('navigation', 'teleop') or replay):
+    if hardware and (mode not in ('navigation', 'teleop', 'teleop_raw') or replay):
         raise ValueError('Hardware commands require live navigation or teleop mode')
     share = Path(get_package_share_directory('g1_navigation'))
     source = arg('sensor_source')
@@ -34,7 +37,7 @@ def build(context):
         raise ValueError('Mapping requires a new absolute session_directory')
     if mode == 'teleop' and session and (not Path(session).is_absolute() or Path(session).exists()):
         raise ValueError('Teleop session_directory must be empty or a new absolute path')
-    if mode not in ('mapping', 'teleop') and not all((Path(map_directory) / file).is_file()
+    if mode not in ('mapping', 'teleop', 'teleop_raw') and not all((Path(map_directory) / file).is_file()
                                                for file in ('map.yaml', 'points.npy', 'metadata.json')):
         raise ValueError('Provide a complete saved map_directory')
     actions = []
@@ -50,10 +53,13 @@ def build(context):
             raise ValueError('livox_config must be a Mid360 driver JSON with your sensor and host IPs')
         actions.append(Node(package='livox_ros_driver2', executable='livox_ros_driver2_node',
                             name='livox_lidar_publisher', output='screen', parameters=[{
-                                'xfer_format': 1, 'multi_topic': 0, 'data_src': 0,
+                                # FAST-LIO reads Livox CustomMsg; raw mode reads PointCloud2.
+                                'xfer_format': 0 if mode == 'teleop_raw' else 1, 'multi_topic': 0, 'data_src': 0,
                                 'publish_freq': 10.0, 'output_data_type': 0,
                                 'frame_id': 'livox_frame', 'user_config_path': str(config),
                                 'cmdline_input_bd_code': 'livox0000000001'}]))
+    if mode == 'teleop_raw':
+        return actions + raw_teleop(share, arg, common, replay, hardware, source)
     if start_sensors:
         actions.append(Node(package='fast_lio', executable='fastlio_mapping', output='screen',
              parameters=[fastlio_config, {'use_sim_time': replay}],
@@ -66,17 +72,7 @@ def build(context):
                                                   'robot_config': robot_config,
                                                   'fastlio_config': fastlio_config}]))
         if mode == 'teleop':
-            teleop_config = arg('teleop_config')
-            overrides = yaml.safe_load((share / 'config/nav2_overrides.yaml').read_text())
-            actions.append(Node(package='g1_navigation', executable='footprint_publisher', output='screen',
-                                parameters=[{'points': padded_footprint(overrides), 'use_sim_time': replay}]))
-            footprint_topic = {'approach_zone.footprint_topic': TELEOP_FOOTPRINT_TOPIC}
-            actions.extend(collision_monitor(share, replay, footprint_topic) + [
-                Node(package='g1_navigation', executable='gamepad_teleop', output='screen',
-                     parameters=common + [teleop_config]),
-                Node(package='g1_navigation', executable='command_bridge', output='screen',
-                     parameters=common + [teleop_config, {'enable_hardware': hardware}]),
-            ])
+            actions.extend(teleop_nodes(share, arg, common, replay, hardware))
         if arg('record_bag') == 'true':
             # Teleop without a session directory still records, beside a timestamped name.
             output = session + '_bag' if session else time.strftime('teleop_%Y%m%d_%H%M%S_bag')
@@ -119,6 +115,37 @@ def build(context):
     return actions
 
 
+def teleop_nodes(share, arg, common, replay, hardware, monitor_overrides=None):
+    """Footprint, collision monitor, gamepad and teleop-profile bridge (teleop and teleop_raw)."""
+    teleop_config = arg('teleop_config')
+    overrides = yaml.safe_load((share / 'config/nav2_overrides.yaml').read_text())
+    footprint_topic = {'approach_zone.footprint_topic': TELEOP_FOOTPRINT_TOPIC, **(monitor_overrides or {})}
+    return [
+        Node(package='g1_navigation', executable='footprint_publisher', output='screen',
+             parameters=[{'points': padded_footprint(overrides), 'use_sim_time': replay}]),
+    ] + collision_monitor(share, replay, footprint_topic) + [
+        Node(package='g1_navigation', executable='gamepad_teleop', output='screen',
+             parameters=common + [teleop_config]),
+        Node(package='g1_navigation', executable='command_bridge', output='screen',
+             parameters=common + [teleop_config, {'enable_hardware': hardware}]),
+    ]
+
+
+def raw_teleop(share, arg, common, replay, hardware, source):
+    """Gamepad teleop on raw scans: no FAST-LIO, no odom frame, no memory, no map."""
+    topic = '/g1/lidar/points' if source == 'utlidar' else '/livox/lidar'
+    actions = [Node(package='g1_navigation', executable='raw_obstacles', output='screen',
+                    parameters=common + [{'cloud_topic': topic}])]
+    # Without odometry there is no odom frame to correct for motion between the scan and now.
+    actions.extend(teleop_nodes(share, arg, common, replay, hardware, {'base_shift_correction': False}))
+    if arg('record_bag') == 'true':
+        actions.append(ExecuteProcess(cmd=[
+            'ros2', 'bag', 'record', '-o', time.strftime('teleop_raw_%Y%m%d_%H%M%S_bag'),
+            topic, '/perception/obstacles', '/health/perception', '/joy', '/cmd_vel', '/cmd_vel_safe',
+            '/g1/command_preview', '/g1/autonomy_status', '/tf_static'], output='screen'))
+    return actions
+
+
 def collision_monitor(share, replay, overrides=None):
     """Shared avoidance (config/collision_monitor.yaml) for navigation and teleop."""
     return [
@@ -134,7 +161,7 @@ def generate_launch_description():
     share = Path(get_package_share_directory('g1_navigation'))
     return LaunchDescription([
         DeclareLaunchArgument('mode', default_value='mapping',
-                              choices=['mapping', 'localization', 'navigation', 'teleop']),
+                              choices=['mapping', 'localization', 'navigation', 'teleop', 'teleop_raw']),
         DeclareLaunchArgument('replay', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('enable_hardware', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('record_bag', default_value='true', choices=['true', 'false']),

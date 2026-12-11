@@ -29,3 +29,4 @@ jobs:
           ros2 launch g1_navigation bringup.launch.py --show-args
           timeout 90s python3 scripts/smoke_navigation.py
           timeout 120s python3 scripts/smoke_teleop.py
+          timeout 120s python3 scripts/smoke_teleop.py --raw

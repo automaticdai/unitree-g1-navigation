@@ -11,6 +11,8 @@
     calibration_confirmed: false
     base_to_imu_xyz: [0.0, 0.0, 1.259]
     base_to_imu_xyzw: [0.9996, 0.00006, -0.00195, 0.02826]
+    # teleop_raw only: LiDAR origin in the internal IMU frame (= fastlio extrinsic_T).
+    imu_to_lidar_xyz: [-0.011, -0.02329, 0.04412]
     initial_imu_height: 1.259
     # Scans hold no body returns beyond 0.3 m of the sensor (zero-range no-returns are
     # dropped by FAST-LIO's blind radius); the box guards against raised arms.
